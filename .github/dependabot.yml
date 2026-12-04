@@ -1,5 +1,5 @@
-# Keeps the SHA-pinned actions in .github/workflows current. Updates arrive as
-# one grouped PR a month and are merged by hand.
+# Keeps the SHA-pinned actions in .github/workflows (one grouped PR a month)
+# and the plugin's npm pins (weekly) current. All are merged by hand.
 version: 2
 updates:
   - package-ecosystem: github-actions
@@ -9,3 +9,12 @@ updates:
     groups:
       actions:
         patterns: ["*"]
+  # The plugin has no lockfile (the image runs npm install at build time), so
+  # this keeps the exact pins in plugin/package.json current. Majors by hand.
+  - package-ecosystem: npm
+    directory: /plugin
+    schedule:
+      interval: weekly
+    ignore:
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]
