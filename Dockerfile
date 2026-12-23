@@ -3,8 +3,10 @@
 ARG BASE_IMAGE=nobbe/ignis:latest
 
 # Install the plugin's dependencies outside the Ignis npm workspace, so npm
-# doesn't try to treat the plugin as part of it.
-FROM node:22-slim AS deps
+# doesn't try to treat the plugin as part of it. They are plain JavaScript, so
+# this stage runs on the build machine for every target platform (amd64, arm64)
+# instead of under emulation.
+FROM --platform=$BUILDPLATFORM node:22-slim AS deps
 WORKDIR /plugin
 COPY plugin/package.json ./
 RUN npm install --omit=dev --no-audit --no-fund

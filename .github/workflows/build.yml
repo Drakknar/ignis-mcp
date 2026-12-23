@@ -95,10 +95,38 @@ jobs:
         if: steps.check.outputs.build == 'true'
         run: bash scripts/smoke-test.sh ignis-test
 
-  # The only job with write access. It runs no upstream or proposed code;
-  # it rebuilds the tested image from the same digest and Dockerfile.
-  publish:
+  # The same build and smoke test on a native arm64 runner (issue #26), from
+  # the same upstream digest (a multi-arch index) the build job checked.
+  build-arm64:
     needs: build
+    if: needs.build.outputs.build == 'true'
+    runs-on: ubuntu-24.04-arm
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Build test image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: linux/arm64
+          load: true
+          tags: ignis-test
+          build-args: |
+            BASE_IMAGE=docker.io/nobbe/ignis@${{ needs.build.outputs.upstream }}
+
+      - name: Smoke test
+        run: bash scripts/smoke-test.sh ignis-test
+
+  # The only job with write access. It runs no upstream or proposed code;
+  # it rebuilds the tested images from the same digest and Dockerfile.
+  publish:
+    needs: [build, build-arm64]
     if: needs.build.outputs.build == 'true' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     environment: ghcr # deployments allowed from main only
@@ -109,6 +137,12 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+
+      # The arm64 image's final stage runs two short checks (RUN test, RUN
+      # node) under emulation; its dependencies install natively.
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+        with:
+          platforms: arm64
 
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
@@ -122,7 +156,7 @@ jobs:
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
-          platforms: linux/amd64
+          platforms: linux/amd64,linux/arm64
           push: true
           build-args: |
             BASE_IMAGE=docker.io/nobbe/ignis@${{ needs.build.outputs.upstream }}
@@ -145,7 +179,7 @@ jobs:
   # upstream is unchanged since the last publish comes from your own changes and
   # is left to you.
   triage:
-    needs: build
+    needs: [build, build-arm64]
     if: failure() && needs.build.outputs.build == 'true' && github.ref == 'refs/heads/main' && needs.build.outputs.upstream_changed == 'true'
     runs-on: ubuntu-latest
     permissions:
@@ -191,10 +225,16 @@ jobs:
           FAILING: ${{ needs.build.outputs.upstream }}
         run: |
           set -euo pipefail
-          job=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT/jobs" \
-            --jq '.jobs[] | select(.name == "build") | .id')
-          gh api "repos/$GITHUB_REPOSITORY/actions/jobs/$job/logs" > "$RUNNER_TEMP/build.log" \
-            || echo "(log unavailable)" > "$RUNNER_TEMP/build.log"
+          # The log of each failed build job (amd64 "build", "build-arm64").
+          : > "$RUNNER_TEMP/build.log"
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT/jobs" \
+            --jq '.jobs[] | select((.name == "build" or .name == "build-arm64") and .conclusion == "failure") | "\(.id) \(.name)"' |
+            while read -r job name; do
+              echo "===== job $name" >> "$RUNNER_TEMP/build.log"
+              gh api "repos/$GITHUB_REPOSITORY/actions/jobs/$job/logs" >> "$RUNNER_TEMP/build.log" \
+                || echo "(log unavailable)" >> "$RUNNER_TEMP/build.log"
+            done
+          [ -s "$RUNNER_TEMP/build.log" ] || echo "(log unavailable)" > "$RUNNER_TEMP/build.log"
           # shellcheck disable=SC2153 # IMAGE and UPSTREAM come from the workflow env
           image="${IMAGE,,}"
           last=$(skopeo inspect --creds "$GHCR_CREDS" "docker://$image:latest" 2>/dev/null || echo '{}')
